@@ -140,7 +140,14 @@ func LoadFromEnv() (Config, error) {
 	// Cluster mode configuration
 	cfg.Cluster.Mode = strings.ToLower(getEnv("CLUSTER_MODE", ""))
 	cfg.Cluster.MasterAddr = getEnv("MASTER_ADDR", "")
-	cfg.Cluster.MasterPort = getEnvInt("MASTER_PORT", 9999)
+	cfg.Cluster.MasterPort = 9999
+	if raw := getEnv("MASTER_PORT", ""); raw != "" {
+		port, err := strconv.Atoi(raw)
+		if err != nil || port < 1 || port > 65535 {
+			return Config{}, fmt.Errorf("MASTER_PORT must be an integer between 1 and 65535, got %q", raw)
+		}
+		cfg.Cluster.MasterPort = port
+	}
 	cfg.Cluster.Protocol = strings.ToLower(getEnv("CLUSTER_PROTOCOL", "ws")) // Default to WebSocket
 	
 	// If MASTER_ADDR is set, automatically enable client mode

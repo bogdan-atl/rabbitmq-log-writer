@@ -75,7 +75,7 @@ func (s WebSocketServer) Run(ctx context.Context) error {
 	} else {
 		err = server.ListenAndServe()
 	}
-	
+
 	if err != nil && err != http.ErrServerClosed {
 		return err
 	}
@@ -113,13 +113,17 @@ func (s WebSocketServer) handleWebSocket(w http.ResponseWriter, r *http.Request)
 	// Send ping periodically
 	pingTicker := time.NewTicker(30 * time.Second)
 	defer pingTicker.Stop()
+	done := make(chan struct{})
+	defer close(done)
 
 	go func() {
 		for {
 			select {
+			case <-done:
+				return
 			case <-pingTicker.C:
-				conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err != nil {
+					conn.Close()
 					return
 				}
 			}
@@ -179,4 +183,3 @@ func (s WebSocketServer) handleWebSocket(w http.ResponseWriter, r *http.Request)
 		}
 	}
 }
-

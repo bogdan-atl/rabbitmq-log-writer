@@ -23,7 +23,42 @@ type Publisher struct {
 	Metrics           *metrics.Metrics
 }
 
+type session struct {
+	connDone, chDone <-chan *amqp.Error
+	publish          func(context.Context, amqp.Publishing) error
+	close            func()
+}
+
+func (p Publisher) dial() (*session, error) {
+	tlsCfg, err := p.Config.TLSConfig()
+	if err != nil {
+		return nil, err
+	}
+	conn, err := amqp.DialTLS(p.Config.AMQPURI(), tlsCfg)
+	if err != nil {
+		return nil, err
+	}
+	closeConn := func() { _ = conn.CloseDeadline(time.Now().Add(3 * time.Second)) }
+	ch, err := conn.Channel()
+	if err != nil {
+		closeConn()
+		return nil, err
+	}
+	return &session{
+		connDone: conn.NotifyClose(make(chan *amqp.Error, 1)),
+		chDone:   ch.NotifyClose(make(chan *amqp.Error, 1)),
+		publish: func(ctx context.Context, msg amqp.Publishing) error {
+			return ch.PublishWithContext(ctx, "", p.QueueName, false, false, msg)
+		},
+		close: closeConn,
+	}, nil
+}
+
 func (p Publisher) Run(ctx context.Context, q queue.Queue) error {
+	return p.run(ctx, q, p.dial)
+}
+
+func (p Publisher) run(ctx context.Context, q queue.Queue, dial func() (*session, error)) error {
 	if q == nil {
 		return errors.New("rabbit publisher: queue is nil")
 	}
@@ -40,158 +75,77 @@ func (p Publisher) Run(ctx context.Context, q queue.Queue) error {
 		p.TimestampLocation = time.Local
 	}
 
-	var (
-		conn     *amqp.Connection
-		ch       *amqp.Channel
-		connDone chan *amqp.Error
-		chDone   chan *amqp.Error
-	)
-
-	closeAll := func() {
-		if p.Metrics != nil {
-			p.Metrics.RabbitConnected.Set(0)
-		}
-		if ch != nil {
-			_ = ch.Close()
-			ch = nil
-		}
-		if conn != nil {
-			_ = conn.Close()
-			conn = nil
-		}
-		connDone, chDone = nil, nil
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var deliveries <-chan queue.Delivery
+	if p.Metrics != nil {
+		p.Metrics.RabbitConnected.Set(0)
 	}
-	defer closeAll()
-
-	connect := func() error {
-		closeAll()
-
-		uri := p.Config.AMQPURI()
-		tlsCfg, err := p.Config.TLSConfig()
+	for ctx.Err() == nil {
+		current, err := dial()
 		if err != nil {
 			if p.Metrics != nil {
 				p.Metrics.RabbitConnectErrorsTotal.Inc()
 			}
-			return err
-		}
-
-		var c *amqp.Connection
-		if tlsCfg != nil {
-			c, err = amqp.DialTLS(uri, tlsCfg)
+			log.Printf("rabbit connect error: %v; retry in %s", err, p.PublishInterval)
 		} else {
-			c, err = amqp.Dial(uri)
-		}
-		if err != nil {
-			return err
-		}
-
-		channel, err := c.Channel()
-		if err != nil {
-			_ = c.Close()
 			if p.Metrics != nil {
-				p.Metrics.RabbitConnectErrorsTotal.Inc()
+				p.Metrics.RabbitConnected.Set(1)
 			}
-			return err
-		}
-
-		conn = c
-		ch = channel
-		connDone = conn.NotifyClose(make(chan *amqp.Error, 1))
-		chDone = ch.NotifyClose(make(chan *amqp.Error, 1))
-		if p.Metrics != nil {
-			p.Metrics.RabbitConnected.Set(1)
-		}
-
-		log.Printf("rabbit connected: %s:%d vhost=%s tls=%v queue=%s",
-			p.Config.Host, p.Config.Port, p.Config.VHost, p.Config.TLS.Enabled, p.QueueName)
-		return nil
-	}
-
-	ensureConnected := func() bool {
-		if conn == nil || ch == nil {
-			return false
+			log.Printf("rabbit connected: %s:%d vhost=%s tls=%v queue=%s",
+				p.Config.Host, p.Config.Port, p.Config.VHost, p.Config.TLS.Enabled, p.QueueName)
+			if deliveries == nil {
+				deliveries = queue.Read(ctx, q)
+			}
+			err = p.serve(ctx, current, deliveries)
+			if p.Metrics != nil {
+				p.Metrics.RabbitConnected.Set(0)
+			}
+			current.close()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.Printf("rabbit disconnected: %v; retry in %s", err, p.PublishInterval)
 		}
 		select {
-		case <-connDone:
-			return false
-		case <-chDone:
-			return false
-		default:
-			return true
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(p.PublishInterval):
 		}
 	}
+	return ctx.Err()
+}
 
+func (p Publisher) serve(ctx context.Context, s *session, deliveries <-chan queue.Delivery) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		default:
-		}
-
-		msg, ack, err := q.Next(ctx)
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return err
-			}
-			// keep looping; queue errors are unusual but shouldn't crash the pod forever
-			log.Printf("queue next error: %v", err)
-			select {
-			case <-ctx.Done():
+		case err := <-s.connDone:
+			return fmt.Errorf("connection closed: %v", err)
+		case err := <-s.chDone:
+			return fmt.Errorf("channel closed: %v", err)
+		case d, ok := <-deliveries:
+			if !ok {
 				return ctx.Err()
-			case <-time.After(1 * time.Second):
-				continue
 			}
-		}
-
-		// Retry publish of THIS message until success or context cancelled.
-		for {
-			for !ensureConnected() {
-				if err := connect(); err != nil {
-					log.Printf("rabbit connect error: %v; retry in %s", err, p.PublishInterval)
-					select {
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-time.After(p.PublishInterval):
-						continue
-					}
-				}
-			}
-
-			body := withTimestamp(msg, p.TimestampLocation)
-			err := ch.PublishWithContext(
-				ctx,
-				"",          // default exchange
-				p.QueueName, // routing key = queue name
-				false,       // mandatory
-				false,       // immediate
-				amqp.Publishing{
-					ContentType:  "text/plain",
-					DeliveryMode: amqp.Persistent,
-					Body:         []byte(body),
-					Timestamp:    time.Now(),
-				},
-			)
-			if err == nil {
+			err := s.publish(ctx, amqp.Publishing{
+				ContentType:  "text/plain",
+				DeliveryMode: amqp.Persistent,
+				Body:         []byte(withTimestamp(d.Message, p.TimestampLocation)),
+				Timestamp:    time.Now(),
+			})
+			if err != nil {
 				if p.Metrics != nil {
-					p.Metrics.RabbitPublishedTotal.Inc()
+					p.Metrics.RabbitPublishErrorsTotal.Inc()
 				}
-				if ack != nil {
-					if err := ack(); err != nil {
-						log.Printf("queue ack error: %v", err)
-					}
-				}
-				break
+				return fmt.Errorf("publish: %w", err)
 			}
-
 			if p.Metrics != nil {
-				p.Metrics.RabbitPublishErrorsTotal.Inc()
+				p.Metrics.RabbitPublishedTotal.Inc()
 			}
-			log.Printf("rabbit publish error: %v; reconnect and retry in %s", err, p.PublishInterval)
-			closeAll()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(p.PublishInterval):
+			if err := d.Ack(); err != nil {
+				log.Printf("queue ack error: %v", err)
 			}
 		}
 	}
@@ -205,5 +159,3 @@ func withTimestamp(msg string, loc *time.Location) string {
 	ts := now.Format("2006-01-02 15:04:05")
 	return fmt.Sprintf("[%s] %s", ts, msg)
 }
-
-

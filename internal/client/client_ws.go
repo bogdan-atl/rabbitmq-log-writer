@@ -33,6 +33,9 @@ func (c WebSocketClient) Run(ctx context.Context) error {
 		return errors.New("client: queue is nil")
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var deliveries <-chan queue.Delivery
 	log.Printf("client: connecting to master at %s", c.MasterURL)
 
 	for {
@@ -54,9 +57,14 @@ func (c WebSocketClient) Run(ctx context.Context) error {
 		}
 
 		log.Printf("client: connected to master at %s", c.MasterURL)
-		if err := c.handleConnection(ctx, conn); err != nil {
+		if deliveries == nil {
+			deliveries = queue.Read(ctx, c.Queue)
+		}
+		if err := c.handleConnection(ctx, conn, deliveries); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			log.Printf("client: connection error: %v; reconnecting in %s", err, c.RetryInterval)
-			conn.Close()
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -72,11 +80,11 @@ func (c WebSocketClient) connect(ctx context.Context, url string) (*websocket.Co
 		HandshakeTimeout: 10 * time.Second,
 		TLSClientConfig:  c.TLSConfig, // Use TLS config if provided (for wss://)
 	}
-	
+
 	// Add headers for WebSocket upgrade
 	headers := make(http.Header)
 	headers.Set("User-Agent", "udp-logger-client/1.0")
-	
+
 	conn, resp, err := dialer.DialContext(ctx, url, headers)
 	if err != nil {
 		if resp != nil {
@@ -95,71 +103,64 @@ func (c WebSocketClient) connect(ctx context.Context, url string) (*websocket.Co
 		return nil, resp, err
 	}
 
-	// Set read/write deadlines
-	conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	
-	// Enable pong handler for keepalive
-	conn.SetPongHandler(func(string) error {
-		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		return nil
-	})
-
 	return conn, resp, nil
 }
 
-func (c WebSocketClient) handleConnection(ctx context.Context, conn *websocket.Conn) error {
+func (c WebSocketClient) handleConnection(ctx context.Context, conn *websocket.Conn, deliveries <-chan queue.Delivery) error {
 	defer conn.Close()
-
-	// Create a connection-specific context
-	connCtx, cancelConn := context.WithCancel(ctx)
-	defer cancelConn()
-
-	// Main loop: read one message, send it, then ack.
-	// This preserves "unsent messages stay in queue" semantics.
+	// Gorilla processes control frames only while reading. The master
+	// sends a ping every 30s and expects a pong even on an idle queue.
+	refresh := func() error { return conn.SetReadDeadline(time.Now().Add(60 * time.Second)) }
+	if err := refresh(); err != nil {
+		return err
+	}
+	pong := conn.PingHandler()
+	conn.SetPingHandler(func(data string) error {
+		if err := pong(data); err != nil {
+			return err
+		}
+		return refresh()
+	})
+	disconnected := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, err := conn.NextReader(); err != nil {
+				disconnected <- err
+				conn.Close()
+				return
+			}
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-connCtx.Done():
-			return connCtx.Err()
-		default:
-		}
-
-		msg, ack, err := c.Queue.Next(connCtx)
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return connCtx.Err()
-			}
-			select {
-			case <-connCtx.Done():
-				return connCtx.Err()
-			case <-time.After(1 * time.Second):
-				continue
-			}
-		}
-
-		message := map[string]interface{}{
-			"type":     "batch",
-			"count":    1,
-			"messages": []string{msg},
-		}
-
-		conn.SetWriteDeadline(time.Now().Add(60 * time.Second))
-		if err := conn.WriteJSON(message); err != nil {
-			// On write failure message is not acked and will be retried.
-			log.Printf("client: send batch error: %v (batch size: 1)", err)
+		case err := <-disconnected:
 			return err
-		}
+		case d, ok := <-deliveries:
+			if !ok {
+				return ctx.Err()
+			}
+			message := map[string]interface{}{
+				"type":     "batch",
+				"count":    1,
+				"messages": []string{d.Message},
+			}
 
-		if ack != nil {
-			if err := ack(); err != nil {
+			conn.SetWriteDeadline(time.Now().Add(60 * time.Second))
+			if err := conn.WriteJSON(message); err != nil {
+				// On write failure message is not acked and will be retried.
+				log.Printf("client: send batch error: %v (batch size: 1)", err)
+				return err
+			}
+
+			if err := d.Ack(); err != nil {
 				log.Printf("client: queue ack error: %v", err)
 			}
-		}
-		if c.Metrics != nil {
-			c.Metrics.RabbitPublishedTotal.Inc()
+			if c.Metrics != nil {
+				c.Metrics.RabbitPublishedTotal.Inc()
+			}
 		}
 	}
-}
 
+}
